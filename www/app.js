@@ -164,7 +164,7 @@
   async function getAssistantDeviceContext(){if(!hardwareEnabled)return{enabled:false};try{const config=await apiGet('/api/config');State.config=config;return{connected:true,device:State.name,address:State.address,temperature:State.status?.temperature??null,humidity:State.status?.humidity??null,sensor:State.status?.dht||null,config,relays:(State.status?.relays||[]).map(({id,function:relayFunction,mode,state})=>({id,function:relayFunction,mode,state}))}}catch{return{connected:false,device:State.name,address:State.address,lastKnownConfig:State.config,sensor:State.status?.dht||null}}}
   globalThis.GrowNavigation=Object.freeze({showView});
   globalThis.GrowDevice=Object.freeze({getAssistantContext:getAssistantDeviceContext,isEnabled:()=>hardwareEnabled,
-    getSensorIncidents:()=>apiGet('/api/sensors/incidents'),post:apiPost,postForm:(path,values)=>apiRequest(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params(values)}),refresh:loadStatus,address:()=>State.address,
+    getSensorIncidents:()=>apiGet('/api/sensors/incidents'),pairSensorIncidentCloud:values=>apiRequest('/api/sensors/incidents/cloud',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params(values)}),post:apiPost,postForm:(path,values)=>apiRequest(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params(values)}),refresh:loadStatus,address:()=>State.address,
     renderRemoteRelays:(relays,fresh,env)=>{renderDashboardRelays(relays,env||{});$('dashboardSystemsPanel')?.classList.toggle('device-offline',!fresh)},
     enterLocal:()=>{controllerReady=true;applyConnect(true);updateLocalIdentity();$('mobileCloudStatus').textContent='Control local';showView('dashboard')}
   });

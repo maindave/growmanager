@@ -15,6 +15,7 @@
 #include "GrowDHT.h"
 #include "SensorReadScheduler.h"
 #include "SensorIncidentLog.h"
+#include "SensorIncidentSync.h"
 #include "JsonValidity.h"
 #include <time.h>
 #include <EEPROM.h>
@@ -28,7 +29,7 @@
 // Functions + Auto / Manual
 // ======================================================
 
-const char* firmwareVersion = "2.6.24-sensor-incidents";
+const char* firmwareVersion = "2.6.25-diagnostic-cloud";
 const char* deviceName = "armario-cultivo";
 
 // ======================================================
@@ -274,6 +275,15 @@ unsigned int dhtReinitializations = 0;
 unsigned int dhtSala2Reinitializations = 0;
 GrowSensors::Schedule sensorReadSchedule;
 GrowSensors::IncidentLog sensorIncidentLog;
+GrowSensors::IncidentSync sensorIncidentSync;
+struct SensorJsonWriter { String* text=nullptr; void send(const char* value); };
+struct SensorDiagnosticPairing {uint32_t magic;char workspace[37];char device[81];char token[65];};
+SensorDiagnosticPairing sensorDiagnosticPairing={};
+static constexpr int EEPROM_SENSOR_DIAGNOSTIC_PAIRING=640;
+static_assert(EEPROM_SENSOR_DIAGNOSTIC_PAIRING+sizeof(SensorDiagnosticPairing)<=EEPROM_SIZE,"Diagnostic pairing exceeds EEPROM");
+bool sensorCloudInFlight=false,sensorCloudBlocked=false,sensorCloudAttempted=false,sensorCloudHadSuccess=false;
+uint32_t sensorCloudLastAttempt=0,sensorCloudLastSuccess=0,sensorCloudFailures=0;
+int sensorCloudLastResult=0;
 
 // Independent readings for Sala 2. Existing controls continue using Sala 1.
 float temperatureSala2 = NAN, humiditySala2 = NAN;
@@ -350,7 +360,7 @@ void loadCloudPairing() {
   for(unsigned i=0;i<64;i++)if(!isxdigit(cloudPairing.token[i])){memset(&cloudPairing,0,sizeof(cloudPairing));return;}
 }
 void clearCloudPairing() {
-  cloudTransport.cancel();cloudBacklog.clear();memset(&cloudFault,0,sizeof(cloudFault));ESP.rtcUserMemoryWrite(0,reinterpret_cast<uint32_t*>(&cloudFault),sizeof(cloudFault));memset(&cloudPairing,0,sizeof(cloudPairing));
+  if(!sensorCloudInFlight)cloudTransport.cancel();cloudBacklog.clear();memset(&cloudFault,0,sizeof(cloudFault));ESP.rtcUserMemoryWrite(0,reinterpret_cast<uint32_t*>(&cloudFault),sizeof(cloudFault));memset(&cloudPairing,0,sizeof(cloudPairing));
   EEPROM.put(EEPROM_CLOUD,cloudPairing);EEPROM.commit();cloudAttempted=cloudHadSuccess=cloudWasActive=false;cloudBlocked=!cloudSchedulerReady;cloudFailures=0;cloudLastResult=cloudSchedulerReady?0:-10;cloudLastSample=0;cloudEventAck=cloudEventCaptured=0;
 }
 String cloudStatusJson() {
@@ -379,6 +389,7 @@ String cloudReadingsJson() {
   return json+"]";
 }
 void runCloudTelemetry() {
+  if(sensorCloudInFlight)return;
   uint32_t now=millis();
   if(!cloudSchedulerReady||cloudPairing.magic!=0x47524331||String(cloudPairing.room)!=String(environmentRoomId))return;
   bool validClock=cloudUtcEpoch()>=1700000000;
@@ -1998,13 +2009,14 @@ const char* sensorDiagnosticError(uint8_t error) {
  const char* names[]={"none","not_started","line_held_low","response_low_timeout","response_high_timeout","data_timeout","checksum","unknown","out_of_range","not_initialized"};
  return error<10?names[error]:"unknown";
 }
-void streamSensorEvent(const GrowSensors::Event& e) {
+void SensorJsonWriter::send(const char* value) {if(text)*text+=value;else server.sendContent(value);}
+void writeSensorEvent(const GrowSensors::Event& e,SensorJsonWriter& output) {
  char buffer[160];
  snprintf(buffer,sizeof(buffer),"{\"sequence\":%lu,\"atMs\":%lu,\"epoch\":%lu,\"kind\":%u,\"subject\":%u,\"value\":%ld}",
   (unsigned long)e.sequence,(unsigned long)e.at,(unsigned long)e.epoch,unsigned(e.kind),unsigned(e.subject),(long)e.value);
- server.sendContent(buffer);
+ output.send(buffer);
 }
-void streamSensorIncident(const GrowSensors::Incident& i) {
+void writeSensorIncident(const GrowSensors::Incident& i,SensorJsonWriter& output) {
  char buffer[700];
  const auto& o=i.observation;String label=pinToString(i.gpio);
  snprintf(buffer,sizeof(buffer),"{\"id\":%lu,\"sensor\":%u,\"gpio\":%u,\"pin\":\"%s\",\"startedAtMs\":%lu,\"startedEpoch\":%lu,\"recoveredAtMs\":%lu,\"recoveredEpoch\":%lu,\"recovered\":%s,\"hadPriorReading\":%s,\"failures\":%lu,\"readerRestarts\":%lu,\"firstError\":\"%s\",\"lastError\":\"%s\",\"heap\":%lu,\"wifiStatus\":%u,\"rssi\":%d,\"relayMask\":%u,\"cloudActive\":%s,\"cloudStep\":%u,\"omittedBefore\":%u,\"before\":[",
@@ -2012,10 +2024,85 @@ void streamSensorIncident(const GrowSensors::Incident& i) {
  (unsigned long)i.recoveredAt,(unsigned long)i.recoveredEpoch,i.recovered?"true":"false",i.hadPriorReading?"true":"false",
  (unsigned long)i.failures,(unsigned long)i.readerRestarts,sensorDiagnosticError(i.firstError),sensorDiagnosticError(i.lastError),
  (unsigned long)o.heap,unsigned(o.wifi),int(o.rssi),unsigned(o.relays),o.cloudActive?"true":"false",unsigned(o.cloudStep),unsigned(i.omittedBefore));
- server.sendContent(buffer);
- for(unsigned n=0;n<i.beforeCount;n++){if(n)server.sendContent(",");streamSensorEvent(i.before[n]);}
- server.sendContent("]}");
+ output.send(buffer);
+ for(unsigned n=0;n<i.beforeCount;n++){if(n)output.send(",");writeSensorEvent(i.before[n],output);}
+ output.send("]}");
 }
+void streamSensorEvent(const GrowSensors::Event& e) {SensorJsonWriter output;writeSensorEvent(e,output);}
+void streamSensorIncident(const GrowSensors::Incident& i) {SensorJsonWriter output;writeSensorIncident(i,output);}
+void loadSensorDiagnosticPairing() {
+ EEPROM.get(EEPROM_SENSOR_DIAGNOSTIC_PAIRING,sensorDiagnosticPairing);
+ sensorDiagnosticPairing.workspace[36]=0;sensorDiagnosticPairing.device[80]=0;sensorDiagnosticPairing.token[64]=0;
+ bool valid=sensorDiagnosticPairing.magic==0x53494C31&&strlen(sensorDiagnosticPairing.workspace)==36&&strlen(sensorDiagnosticPairing.token)==64&&strlen(sensorDiagnosticPairing.device)>0;
+ for(unsigned n=0;n<strlen(sensorDiagnosticPairing.token);n++)if(!isxdigit(sensorDiagnosticPairing.token[n]))valid=false;
+ if(!valid)memset(&sensorDiagnosticPairing,0,sizeof(sensorDiagnosticPairing));
+}
+String sensorDiagnosticCloudStatus() {
+ bool paired=sensorDiagnosticPairing.magic==0x53494C31;
+ const char* state=!paired?"unconfigured":sensorCloudBlocked?"blocked":sensorCloudInFlight?"publishing":WiFi.status()!=WL_CONNECTED?"offline":cloudUtcEpoch()<1700000000?"waiting_clock":sensorCloudFailures?"retrying":sensorCloudHadSuccess?"connected":"ready";
+ String json=F("{\"configured\":");json+=paired?"true":"false";
+ json+=F(",\"workspaceId\":\"");json+=paired?sensorDiagnosticPairing.workspace:"";
+ json+=F("\",\"deviceKey\":\"");json+=paired?sensorDiagnosticPairing.device:"";
+ json+=F("\",\"state\":\"");json+=state;json+=F("\",\"lastResult\":");json+=sensorCloudLastResult;
+ json+=F(",\"lastSuccessAgeSeconds\":");json+=sensorCloudHadSuccess?String((millis()-sensorCloudLastSuccess)/1000UL):String("null");
+ json+='}';return json;
+}
+void handleSensorDiagnosticCloud(){addCORS();server.send(200,"application/json",sensorDiagnosticCloudStatus());}
+void pairSensorDiagnosticCloud(){
+ String workspace=server.arg("workspaceId"),device=server.arg("deviceKey"),token=server.arg("token");
+ bool valid=workspace.length()==36&&device.length()>0&&device.length()<=80&&token.length()==64;
+ for(unsigned n=0;n<workspace.length();n++)if((n==8||n==13||n==18||n==23)?workspace[n]!='-':!isxdigit(workspace[n]))valid=false;
+ for(unsigned n=0;n<device.length();n++)if(!isalnum(device[n])&&device[n]!='.'&&device[n]!=':'&&device[n]!='-'&&device[n]!='_')valid=false;
+ for(unsigned n=0;n<token.length();n++)if(!isxdigit(token[n]))valid=false;
+ if(!valid){addCORS();server.send(400,"application/json","{\"error\":\"invalid_diagnostic_pairing\"}");return;}
+ SensorDiagnosticPairing next={};next.magic=0x53494C31;workspace.toCharArray(next.workspace,sizeof(next.workspace));device.toCharArray(next.device,sizeof(next.device));token.toCharArray(next.token,sizeof(next.token));
+ EEPROM.put(EEPROM_SENSOR_DIAGNOSTIC_PAIRING,next);
+ if(!EEPROM.commit()){addCORS();server.send(500,"application/json","{\"error\":\"diagnostic_pairing_save_failed\"}");return;}
+ if(sensorCloudInFlight)cloudTransport.cancel();sensorCloudInFlight=false;
+ sensorDiagnosticPairing=next;sensorCloudBlocked=!cloudSchedulerReady;sensorCloudAttempted=false;sensorCloudFailures=0;sensorCloudLastResult=cloudSchedulerReady?0:-10;sensorCloudHadSuccess=false;
+ sensorIncidentSync=GrowSensors::IncidentSync();handleSensorDiagnosticCloud();
+}
+void appendDiagnosticHealth(String& json){
+ const float t[]={latestTemperature,latestTemperatureSala2},h[]={latestHumidity,latestHumiditySala2};
+ const uint32_t reads[]={dhtReadCount,dhtSala2ReadCount},ok[]={dhtSuccessCount,dhtSala2SuccessCount},failed[]={dhtFailureCount,dhtSala2FailureCount};
+ json+=F(",\"sensors\":[");
+ for(unsigned n=0;n<2;n++){
+  if(n)json+=',';char buffer[240],temperatureText[20],humidityText[20];
+  if(isfinite(t[n]))snprintf(temperatureText,sizeof(temperatureText),"%.1f",double(t[n]));else strcpy(temperatureText,"null");
+  if(isfinite(h[n]))snprintf(humidityText,sizeof(humidityText),"%.1f",double(h[n]));else strcpy(humidityText,"null");
+  snprintf(buffer,sizeof(buffer),"{\"room\":%u,\"fresh\":%s,\"temperature\":%s,\"humidity\":%s,\"readCount\":%lu,\"successCount\":%lu,\"failureCount\":%lu}",n+1,supervisedSensorFresh(n+1)?"true":"false",temperatureText,humidityText,(unsigned long)reads[n],(unsigned long)ok[n],(unsigned long)failed[n]);json+=buffer;
+ }json+=']';
+}
+void runSensorDiagnosticCloud(){
+ const uint32_t now=millis();
+ if(sensorCloudInFlight){
+  if(cloudTransport.active()){cloudWorking=true;cloudTransport.poll();cloudWorking=false;}
+  if(!cloudTransport.active()){
+   sensorCloudInFlight=false;sensorCloudLastResult=cloudTransport.result;
+   if(sensorCloudLastResult>=200&&sensorCloudLastResult<300){sensorCloudHadSuccess=true;sensorCloudLastSuccess=now;sensorCloudFailures=0;sensorIncidentSync.acknowledge();}
+   else{sensorCloudFailures++;if(sensorCloudLastResult==401||sensorCloudLastResult==403)sensorCloudBlocked=true;}
+   sensorDiagnosticEvent(GrowSensors::DiagnosticCloudFinished,0,sensorCloudLastResult);
+  }return;
+ }
+ if(sensorDiagnosticPairing.magic!=0x53494C31||sensorCloudBlocked||!cloudSchedulerReady||cloudTransport.active()||cloudWasActive||WiFi.status()!=WL_CONNECTED||cloudUtcEpoch()<1700000000)return;
+ if(sensorCloudAttempted&&!GrowCloud::expired(now,sensorCloudLastAttempt,GrowCloud::retryDelay(sensorCloudFailures)))return;
+ sensorCloudAttempted=true;sensorCloudLastAttempt=now;
+ const GrowSensors::Incident* incident=sensorIncidentSync.capture(sensorIncidentLog);
+ String body;if(!body.reserve(2200)){sensorCloudFailures++;sensorCloudLastResult=-12;return;}
+ body=F("{\"p_workspace_id\":\"");body+=sensorDiagnosticPairing.workspace;body+=F("\",\"p_device_key\":\"");body+=sensorDiagnosticPairing.device;
+ body+=F("\",\"p_token\":\"");body+=sensorDiagnosticPairing.token;body+=F("\",\"p_report\":{\"schemaVersion\":1,\"bootId\":");body+=environmentBootId;
+ body+=F(",\"uptimeMs\":");body+=millis();body+=F(",\"epoch\":");body+=cloudUtcEpoch();body+=F(",\"firmware\":\"");body+=firmwareVersion;
+ body+=F("\",\"powerCycleSupported\":false,\"evictedIncidents\":");body+=sensorIncidentLog.evictedIncidents;body+=F(",\"incidents\":[");
+ if(incident){SensorJsonWriter output;output.text=&body;writeSensorIncident(*incident,output);}
+ body+=']';appendDiagnosticHealth(body);body+=F("}}");
+ if(!GrowJson::validObject(body.c_str(),body.length())){sensorCloudFailures++;sensorCloudLastResult=-12;return;}
+ String request="POST /rest/v1/rpc/ingest_sensor_diagnostic_report HTTP/1.1\r\nHost: "+String(cloudHost)+"\r\napikey: "+String(cloudPublishableKey)+"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+String(body.length())+"\r\n\r\n";
+ if(!request.concat(body)){sensorCloudFailures++;sensorCloudLastResult=-12;return;}
+ // Free the token-bearing body before TLS allocations begin on the next poll.
+ for(size_t n=0;n<body.length();n++)body.setCharAt(n,0);body=String();
+ if(cloudTransport.start(cloudHost,std::move(request),cloudUtcEpoch())){sensorCloudInFlight=true;sensorDiagnosticEvent(GrowSensors::DiagnosticCloudStarted,0,0);}
+}
+
 void handleSensorIncidents() {
  addCORS();
  if(!server.chunkedResponseModeStart(200,"application/json"))return;
@@ -2025,12 +2112,13 @@ void handleSensorIncidents() {
  server.sendContent(buffer);bool first=true;
  for(const auto& i:sensorIncidentLog.active)if(i.id){if(!first)server.sendContent(",");first=false;streamSensorIncident(i);}
  for(const auto& i:sensorIncidentLog.completed)if(i.id){if(!first)server.sendContent(",");first=false;streamSensorIncident(i);}
- server.sendContent("],\"recentEvents\":[");
+ server.sendContent("],\"diagnosticCloud\":");server.sendContent(sensorDiagnosticCloudStatus());
+ server.sendContent(",\"recentEvents\":[");
  for(unsigned n=0;n<sensorIncidentLog.recentCount;n++){
   if(n)server.sendContent(",");
   streamSensorEvent(sensorIncidentLog.recent[(sensorIncidentLog.recentNext+GrowSensors::IncidentLog::RecentCapacity-sensorIncidentLog.recentCount+n)%GrowSensors::IncidentLog::RecentCapacity]);
  }
- server.sendContent("]}");server.chunkedResponseFinalize();
+ server.sendContent("]");String health;appendDiagnosticHealth(health);server.sendContent(health);server.sendContent("}");server.chunkedResponseFinalize();
 }
 
 void handleApiDiagnostics() {
@@ -2858,13 +2946,16 @@ void setup() {
   loadLightChannels();
   loadEnvironmentConfig();
   loadCloudPairing();
+  loadSensorDiagnosticPairing();
   // BearSSL yields during certificate work. Keep existing output control serviced
   // from CONT context; DHT reads remain outside this short callback.
   cloudSchedulerReady=schedule_recurrent_function_us([](){if(cloudWorking)runAutomations();return true;},200000);
-  if(!cloudSchedulerReady){cloudBlocked=true;cloudLastResult=-10;}
+  if(!cloudSchedulerReady){cloudBlocked=true;cloudLastResult=-10;sensorCloudBlocked=true;sensorCloudLastResult=-10;}
   ESP.rtcUserMemoryRead(0,reinterpret_cast<uint32_t*>(&cloudFault),sizeof(cloudFault));
   String resetReason=ESP.getResetReason();
   if(cloudPairing.magic==0x47524331&&(resetReason.indexOf("Watchdog")>=0||resetReason.indexOf("Exception")>=0||cloudFault.magic==0x47524631)){cloudBlocked=true;cloudLastResult=-11;}
+
+  if(resetReason.indexOf("Watchdog")>=0||resetReason.indexOf("Exception")>=0||cloudFault.magic==0x47524631){sensorCloudBlocked=true;sensorCloudLastResult=-11;}
 
   // GPIO1 is relay D1: disable UART before assigning relay outputs.
   Serial.end();
@@ -3018,6 +3109,9 @@ void setup() {
     handleOptions
   );
 
+  server.on("/api/sensors/incidents/cloud",HTTP_GET,handleSensorDiagnosticCloud);
+  server.on("/api/sensors/incidents/cloud",HTTP_POST,pairSensorDiagnosticCloud);
+  server.on("/api/sensors/incidents/cloud",HTTP_OPTIONS,handleOptions);
   server.on("/api/sensors/incidents",HTTP_GET,handleSensorIncidents);
   server.on("/api/sensors/incidents",HTTP_OPTIONS,handleOptions);
   server.begin();
@@ -3121,6 +3215,7 @@ void loop() {
   runAutomations();
 
   runCloudTelemetry();
+  runSensorDiagnosticCloud();
 
   delay(20);
 }

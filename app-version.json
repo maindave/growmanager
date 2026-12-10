@@ -1,8 +1,8 @@
 {
-  "versionName": "2.6.39",
-  "versionCode": 59,
-  "publishedAt": "2026-12-09T23:35:54-03:00",
+  "versionName": "2.6.40",
+  "versionCode": 60,
+  "publishedAt": "2026-12-09T23:59:27-03:00",
   "apkUrl": "https://maindave.github.io/growmanager/downloads/growmanager-latest.apk",
   "apkAvailable": false,
-  "releaseNotes": "Registro de incidentes de sensores con eventos previos de relés, Wi-Fi y publicación remota, recuperación y descarga de informes."
+  "releaseNotes": "Respaldo persistente de incidentes de sensores en el proyecto, consulta del último envío y soporte para publicación autónoma del diagnóstico."
 }

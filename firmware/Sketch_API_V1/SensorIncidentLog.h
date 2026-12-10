@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 namespace GrowSensors {
-enum EventKind : uint8_t { Boot=1,RelayChanged,WifiChanged,CloudStarted,CloudFinished,ReadFailed,ReadRecovered,ReaderRestarted,ReadErrorChanged };
+enum EventKind : uint8_t { Boot=1,RelayChanged,WifiChanged,CloudStarted,CloudFinished,ReadFailed,ReadRecovered,ReaderRestarted,ReadErrorChanged,DiagnosticCloudStarted,DiagnosticCloudFinished };
 struct Observation { uint32_t now=0,epoch=0,heap=0; int16_t rssi=0; uint8_t wifi=0,relays=0,cloudStep=0; bool cloudActive=false; };
 struct Event { uint32_t sequence=0,at=0,epoch=0; int32_t value=0; uint8_t kind=0,subject=0; };
 struct Incident {

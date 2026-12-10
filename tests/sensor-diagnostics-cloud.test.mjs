@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
+const storage=new Map(),nodes=new Map(),calls=[];let project={id:'one',role:'owner'};
+const record={id:1,sensor:2,pin:'D13',startedAtMs:1000,recovered:false,failures:3,before:[]};
+const report={schemaVersion:1,bootId:123,uptimeMs:2000,epoch:1800000000,firmware:'test',incidents:[record],diagnosticCloud:{configured:false}};
+const ctx=vm.createContext({console,Date,setInterval(){},setTimeout(){},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},document:{getElementById:id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',disabled:false});return nodes.get(id)},addEventListener(){}},GrowAuth:{getUser:()=>({id:'owner'}),isLocal:()=>false},CultivoRepository:{getCurrentWorkspace:()=>project},GrowDevice:{address:()=> '192.168.1.25',pairSensorIncidentCloud:async v=>calls.push({type:'pair',values:v})},GrowSupabase:{client:{rpc:async(name,args)=>{calls.push({type:'rpc',name,args});return name==='provision_sensor_diagnostics'?{data:'TEST-TOKEN'}:{data:null}},from:table=>({select(){return this},eq(){return this},order(){return this},limit(){return this},then(resolve){resolve({data:project.id==='one'?(table==='sensor_diagnostic_reports'?[{received_at:new Date().toISOString(),payload:report}]:[{boot_id:123,incident_id:1,firmware:'test',report_uptime_ms:2000,report_epoch:1800000000,last_received_at:new Date().toISOString(),record}]):[]})}})}}});
+vm.runInContext(readFileSync(new URL('../sensor-diagnostics.js',import.meta.url),'utf8'),ctx);
+await ctx.SensorDiagnostics.saveCloud(report);
+assert.equal(calls[0].name,'save_sensor_diagnostic_report');assert.equal(calls[0].args.p_workspace_id,'one');assert.equal(calls[1].name,'provision_sensor_diagnostics');assert.equal(calls[2].type,'pair');
+assert.ok(![...storage.values()].some(v=>v.includes('TEST-TOKEN')));
+await ctx.SensorDiagnostics.readCloud(true);assert.match(nodes.get('sensorIncidentList').innerHTML,/Sensor 2 · D13/);
+project={id:'two',role:'viewer'};const count=calls.length;await ctx.SensorDiagnostics.saveCloud(report);assert.equal(calls.length,count);
+await ctx.SensorDiagnostics.readCloud(true);assert.doesNotMatch(nodes.get('sensorIncidentList').innerHTML,/Sensor 2 · D13/);
+console.log('Cloud diagnostics client: scoped archive, authenticated save, automatic pairing, token privacy and viewer restrictions passed');
