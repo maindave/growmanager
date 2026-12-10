@@ -466,7 +466,7 @@
 <button class="primary-button" type="submit">Guardar asignación</button>
 </div>
 </form>
-<section class="panel" data-collapsible data-collapse-key="hardware-dht"><div class="section-heading"><div><p class="eyebrow">Diagnóstico dht</p><h3>Salud de los sensores ambientales</h3></div></div><div id="dhtDiagnostics" class="sensor-diagnostics"><p class="field-help">Cargando diagnóstico de los sensores…</p></div><div id="dhtDiagnosticLog" class="sensor-diagnostic-log"></div></section>
+<section class="panel" data-collapsible data-collapse-key="hardware-dht"><div class="section-heading"><div><p class="eyebrow">Diagnóstico dht</p><h3>Salud de los sensores ambientales</h3></div></div><div id="dhtDiagnostics" class="sensor-diagnostics"><p class="field-help">Cargando diagnóstico de los sensores…</p></div><div id="dhtDiagnosticLog" class="sensor-diagnostic-log"></div><section class="sensor-incident-panel"><h4>Registro de incidentes de sensores</h4><p class="field-help">El Wemos registra los fallos aunque la web esté cerrada. Conserva hasta 4 episodios terminados y los activos desde su último arranque; cada episodio incluye hasta 8 eventos de los 2 minutos previos. Este navegador guarda hasta 100 episodios que llegue a consultar.</p><p class="field-help">Un evento cercano es una pista, no una causa demostrada. Se registran órdenes a los relés, no la alimentación real de los equipos. La tensión de los sensores no puede medirse desde el software.</p><p class="field-help">La recuperación actual reinicia el lector automáticamente, pero no corta la alimentación del sensor. Reproducir una desconexión requiere agregar un circuito que conmute su alimentación.</p><div class="form-actions"><button id="refreshSensorIncidents" type="button" class="secondary-button">Actualizar registro</button><button id="downloadSensorIncidents" type="button" class="secondary-button" disabled>Descargar informe</button></div><p id="sensorIncidentMessage" class="field-help" role="status">El registro se consulta al abrir Hardware y cada 30 segundos mientras la aplicación está visible.</p><div id="sensorIncidentList"></div></section></section>
 </section>
 <section class="view" data-view-panel="connection">
 <div class="page-heading">
@@ -598,6 +598,7 @@
 </script>
 <script src="environment-models.js" defer></script>
 <script src="equipment-rooms.js" defer></script>
+<script src="sensor-diagnostics.js" defer></script>
 <script src="environment.js" defer></script>
 <script src="environment-timeline-models.js" defer></script>
 <script src="environment-history-models.js" defer></script>

@@ -14,6 +14,7 @@
 #include <ArduinoOTA.h>
 #include "GrowDHT.h"
 #include "SensorReadScheduler.h"
+#include "SensorIncidentLog.h"
 #include "JsonValidity.h"
 #include <time.h>
 #include <EEPROM.h>
@@ -27,7 +28,7 @@
 // Functions + Auto / Manual
 // ======================================================
 
-const char* firmwareVersion = "2.6.23-environment-sensor";
+const char* firmwareVersion = "2.6.24-sensor-incidents";
 const char* deviceName = "armario-cultivo";
 
 // ======================================================
@@ -272,6 +273,7 @@ unsigned int dhtConsecutiveFailures = 0;
 unsigned int dhtReinitializations = 0;
 unsigned int dhtSala2Reinitializations = 0;
 GrowSensors::Schedule sensorReadSchedule;
+GrowSensors::IncidentLog sensorIncidentLog;
 
 // Independent readings for Sala 2. Existing controls continue using Sala 1.
 float temperatureSala2 = NAN, humiditySala2 = NAN;
@@ -326,6 +328,19 @@ int cloudLastResult=0;
 static_assert(EEPROM_CLOUD+sizeof(CloudPairing)<=EEPROM_SENSOR_PROTECTION,"Cloud EEPROM overflow");
 static_assert(EEPROM_SENSOR_PROTECTION+sizeof(sensorProtection)<=EEPROM_SIZE,"Protection EEPROM overflow");
 uint32_t cloudUtcEpoch() { time_t now=time(nullptr); return now>0?uint32_t(now):0; }
+GrowSensors::Observation sensorObservation() {
+ GrowSensors::Observation o;o.now=millis();o.epoch=cloudUtcEpoch();if(o.epoch<1700000000)o.epoch=0;
+ o.heap=ESP.getFreeHeap();o.wifi=uint8_t(WiFi.status());o.rssi=WiFi.status()==WL_CONNECTED?WiFi.RSSI():0;
+ for(unsigned i=0;i<4;i++)if(relayStates[i])o.relays|=1<<i;
+ o.cloudActive=cloudTransport.active();o.cloudStep=cloudTransport.lastStep;return o;
+}
+void sensorDiagnosticEvent(uint8_t kind,uint8_t subject,int32_t value) {
+ sensorIncidentLog.event(kind,subject,value,sensorObservation());
+}
+void observeDiagnosticWifi() {
+ static int last=-1;const int current=int(WiFi.status());
+ if(current!=last){last=current;sensorDiagnosticEvent(GrowSensors::WifiChanged,0,current);}
+}
 uint32_t roomEpoch() { uint32_t utc=cloudUtcEpoch();return utc>=1700000000?utc-10800UL:0; }
 int roomHours() { return (roomEpoch()%86400UL)/3600; }
 int roomMinutes() { return (roomEpoch()%3600UL)/60; }
@@ -374,6 +389,7 @@ void runCloudTelemetry() {
   if(cloudTransport.active()) { cloudWasActive=true;cloudWorking=true;cloudTransport.poll();cloudWorking=false; }
   if(cloudWasActive&&!cloudTransport.active()){
     cloudWasActive=false;cloudLastResult=cloudTransport.result;
+    sensorDiagnosticEvent(GrowSensors::CloudFinished,0,cloudLastResult);
     if(cloudLastResult>=200&&cloudLastResult<300){cloudHadSuccess=true;cloudLastSuccess=now;cloudFailures=0;cloudBacklog.acknowledge(cloudCapturedThrough);cloudEventAck=cloudEventCaptured;}
     else {cloudFailures++;if((cloudLastResult>=400&&cloudLastResult<500&&cloudLastResult!=408&&cloudLastResult!=429)||cloudLastResult==-9)cloudBlocked=true;}
   }
@@ -381,14 +397,14 @@ void runCloudTelemetry() {
   if(cloudAttempted&&!GrowCloud::expired(now,cloudLastAttempt,GrowCloud::retryDelay(cloudFailures)))return;
   cloudAttempted=true;cloudLastAttempt=now;
   String payload=buildStatusJson(8,true);
-  if (!GrowJson::validObject(payload.c_str(),payload.length())) {cloudFailures++;cloudLastResult=-12;return;}
+  if (!GrowJson::validObject(payload.c_str(),payload.length())) {cloudFailures++;cloudLastResult=-12;sensorDiagnosticEvent(GrowSensors::CloudFinished,0,-12);return;}
   payload.remove(payload.length()-1);payload+=",\"pendingReadings\":"+cloudReadingsJson()+"}";
   String body="{\"p_room_id\":\""+String(cloudPairing.room)+"\",\"p_token\":\""+String(cloudPairing.token)+"\",\"p_sampled_at\":"+String(cloudUtcEpoch())+",\"p_payload\":"+payload+"}";
-  if (!GrowJson::validObject(body.c_str(),body.length())) {cloudFailures++;cloudLastResult=-12;return;}
+  if (!GrowJson::validObject(body.c_str(),body.length())) {cloudFailures++;cloudLastResult=-12;sensorDiagnosticEvent(GrowSensors::CloudFinished,0,-12);return;}
   // Epoch seconds are accepted by a dedicated wrapper; no clock-formatting buffer needed.
   String request="POST /rest/v1/rpc/ingest_environment_device HTTP/1.1\r\nHost: "+String(cloudHost)+"\r\napikey: "+String(cloudPublishableKey)+"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+String(body.length())+"\r\n\r\n"+body;
   cloudCapturedThrough=cloudBacklog.count?cloudBacklog.readings[(cloudBacklog.count<8?cloudBacklog.count:8)-1].sequence:0;
-  if(cloudTransport.start(cloudHost,std::move(request),cloudUtcEpoch()))cloudWasActive=true;
+  if(cloudTransport.start(cloudHost,std::move(request),cloudUtcEpoch())) {cloudWasActive=true;sensorDiagnosticEvent(GrowSensors::CloudStarted,0,0);}
 }
 
 GrowEnvironment::Config environmentConfig;
@@ -1218,8 +1234,10 @@ bool setRelayState(
       : RELAY_OFF
   );
 
+  bool changed=relayStates[index]!=state;
   relayStates[index] =
     state;
+  if(changed)sensorDiagnosticEvent(GrowSensors::RelayChanged,relayNumber,state?1:0);
 
   return state==requested;
 }
@@ -1463,6 +1481,9 @@ void readDHT() {
   float t = reader ? reader->readTemperature() : NAN;
   float h = reader ? reader->readHumidity() : NAN;
   const bool valid = GrowEnvironment::validReading(t, h);
+  uint8_t error=reader?uint8_t(reader->lastError()):9;
+  if(!valid&&error==0)error=8;
+  sensorIncidentLog.observe(channel+1,channel==0?pinDHT:pinDHTSala2,valid,error,sensorObservation());
   if (channel == 0) {
     lastDHTRead = millis();
     dhtReadCount++;
@@ -1476,6 +1497,7 @@ void readDHT() {
       dhtAvailable=dhtHasValidReading && dhtConsecutiveFailures<DHT_FAILURE_THRESHOLD;
       if (reader && dhtConsecutiveFailures%DHT_REINITIALIZE_EVERY==0) {
         reader->begin(); dhtReinitializations++;
+        sensorIncidentLog.readerRestart(1,sensorObservation());
       }
     }
   } else {
@@ -1488,6 +1510,7 @@ void readDHT() {
       dhtSala2FailureCount++; dhtSala2ConsecutiveFailures++;
       if (reader && dhtSala2ConsecutiveFailures%DHT_REINITIALIZE_EVERY==0) {
         reader->begin(); dhtSala2Reinitializations++;
+        sensorIncidentLog.readerRestart(2,sensorObservation());
       }
     }
   }
@@ -1970,6 +1993,45 @@ void handleApiRestart() {
 // ======================================================
 // SENSOR DIAGNOSTICS
 // ======================================================
+
+const char* sensorDiagnosticError(uint8_t error) {
+ const char* names[]={"none","not_started","line_held_low","response_low_timeout","response_high_timeout","data_timeout","checksum","unknown","out_of_range","not_initialized"};
+ return error<10?names[error]:"unknown";
+}
+void streamSensorEvent(const GrowSensors::Event& e) {
+ char buffer[160];
+ snprintf(buffer,sizeof(buffer),"{\"sequence\":%lu,\"atMs\":%lu,\"epoch\":%lu,\"kind\":%u,\"subject\":%u,\"value\":%ld}",
+  (unsigned long)e.sequence,(unsigned long)e.at,(unsigned long)e.epoch,unsigned(e.kind),unsigned(e.subject),(long)e.value);
+ server.sendContent(buffer);
+}
+void streamSensorIncident(const GrowSensors::Incident& i) {
+ char buffer[700];
+ const auto& o=i.observation;String label=pinToString(i.gpio);
+ snprintf(buffer,sizeof(buffer),"{\"id\":%lu,\"sensor\":%u,\"gpio\":%u,\"pin\":\"%s\",\"startedAtMs\":%lu,\"startedEpoch\":%lu,\"recoveredAtMs\":%lu,\"recoveredEpoch\":%lu,\"recovered\":%s,\"hadPriorReading\":%s,\"failures\":%lu,\"readerRestarts\":%lu,\"firstError\":\"%s\",\"lastError\":\"%s\",\"heap\":%lu,\"wifiStatus\":%u,\"rssi\":%d,\"relayMask\":%u,\"cloudActive\":%s,\"cloudStep\":%u,\"omittedBefore\":%u,\"before\":[",
+ (unsigned long)i.id,unsigned(i.sensor),unsigned(i.gpio),label.c_str(),(unsigned long)i.startedAt,(unsigned long)i.startedEpoch,
+ (unsigned long)i.recoveredAt,(unsigned long)i.recoveredEpoch,i.recovered?"true":"false",i.hadPriorReading?"true":"false",
+ (unsigned long)i.failures,(unsigned long)i.readerRestarts,sensorDiagnosticError(i.firstError),sensorDiagnosticError(i.lastError),
+ (unsigned long)o.heap,unsigned(o.wifi),int(o.rssi),unsigned(o.relays),o.cloudActive?"true":"false",unsigned(o.cloudStep),unsigned(i.omittedBefore));
+ server.sendContent(buffer);
+ for(unsigned n=0;n<i.beforeCount;n++){if(n)server.sendContent(",");streamSensorEvent(i.before[n]);}
+ server.sendContent("]}");
+}
+void handleSensorIncidents() {
+ addCORS();
+ if(!server.chunkedResponseModeStart(200,"application/json"))return;
+ char buffer[360];
+ snprintf(buffer,sizeof(buffer),"{\"schemaVersion\":1,\"bootId\":%lu,\"uptimeMs\":%lu,\"epoch\":%lu,\"firmware\":\"%s\",\"powerCycleSupported\":false,\"contextWindowMs\":120000,\"completedCapacity\":4,\"eventCapacity\":48,\"evictedEvents\":%lu,\"evictedIncidents\":%lu,\"incidents\":[",
+ (unsigned long)environmentBootId,(unsigned long)millis(),(unsigned long)cloudUtcEpoch(),firmwareVersion,(unsigned long)sensorIncidentLog.evictedEvents,(unsigned long)sensorIncidentLog.evictedIncidents);
+ server.sendContent(buffer);bool first=true;
+ for(const auto& i:sensorIncidentLog.active)if(i.id){if(!first)server.sendContent(",");first=false;streamSensorIncident(i);}
+ for(const auto& i:sensorIncidentLog.completed)if(i.id){if(!first)server.sendContent(",");first=false;streamSensorIncident(i);}
+ server.sendContent("],\"recentEvents\":[");
+ for(unsigned n=0;n<sensorIncidentLog.recentCount;n++){
+  if(n)server.sendContent(",");
+  streamSensorEvent(sensorIncidentLog.recent[(sensorIncidentLog.recentNext+GrowSensors::IncidentLog::RecentCapacity-sensorIncidentLog.recentCount+n)%GrowSensors::IncidentLog::RecentCapacity]);
+ }
+ server.sendContent("]}");server.chunkedResponseFinalize();
+}
 
 void handleApiDiagnostics() {
   String json = F("{\"dht\":{");
@@ -2808,6 +2870,8 @@ void setup() {
   Serial.end();
   loadIncubatorState();
   initializeHardware();
+  sensorDiagnosticEvent(GrowSensors::Boot,0,0);
+  observeDiagnosticWifi();
   for(int i=0;i<4;i++)if(relayFunctions[i]==FN_INCUBATOR&&relayModes[i]==MODE_MANUAL)
     setRelayState(i+1,incubatorState.on(i));
 
@@ -2954,6 +3018,8 @@ void setup() {
     handleOptions
   );
 
+  server.on("/api/sensors/incidents",HTTP_GET,handleSensorIncidents);
+  server.on("/api/sensors/incidents",HTTP_OPTIONS,handleOptions);
   server.begin();
 
   // ----------------------------------------------------
@@ -2997,6 +3063,7 @@ void setup() {
 // ======================================================
 
 void loop() {
+  observeDiagnosticWifi();
 
   if (restartRequested && millis() - restartRequestedAt >= 750UL) {
     ESP.restart();

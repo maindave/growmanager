@@ -104,3 +104,5 @@ body{line-height:1.35}.content-shell{max-width:1260px}.page-heading{margin:12px 
 @media(max-width:700px){.dashboard-customize{width:100%}.hierarchy-guide{display:grid;grid-template-columns:1fr}.hierarchy-guide i,.recipe-steps>i{display:none}.recipe-steps{display:grid;grid-template-columns:1fr}.agenda-calendar-heading{align-items:flex-start;flex-direction:column}.agenda-calendar-heading>small{display:none}}
 
 .dashboard-system.function-ac{--system-color:#65c9ef}
+
+.sensor-incident-panel{margin-top:20px;border-top:1px solid var(--border);padding-top:16px}.sensor-incident{margin:10px 0;padding:12px;border:1px solid var(--border);border-radius:10px;overflow-wrap:anywhere}.sensor-incident summary{cursor:pointer;font-weight:600}.sensor-incident p,.sensor-incident li{font-size:.8rem;line-height:1.5}.sensor-incident ul{padding-left:20px}.sensor-incident-panel .form-actions{flex-wrap:wrap}
